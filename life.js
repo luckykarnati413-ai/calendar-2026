@@ -262,8 +262,8 @@ function dashboard(){
 const publishers=['BBC World','Al Jazeera','The Hindu','Indian Express','Economic Times','TechCrunch','The Decoder','BBC Technology','Ars Technica','BBC Science','NASA','BBC Business','MIT News','Google Research','OpenAI','Google AI']
 let edition='',limit=25,onlyToday=false
 const localFeeds=['localhost','127.0.0.1'].includes(location.hostname)
+const mobileFeed='https://raw.githubusercontent.com/luckykarnati413-ai/calendar-2026/public-news/briefing.json'
 function newsDefaults(){
- if(!localFeeds)db.online=false
  if(!db.publishers){
   db.publishers=publishers.slice()
   if(db.topics.includes('AI'))db.topics=[...new Set([...db.topics,'AI research','AI releases'])]
@@ -274,7 +274,9 @@ function newsStatus(){
  if(busy)return 'Checking feeds…'
  const last=db.feed?'Fetched '+new Date(db.feed.updated*1000).toLocaleString():'No saved edition'
  if(!db.online)return 'Updates off · '+last
- return (db.newsError?'Offline or unavailable · ':'')+last
+ if(db.newsError)return 'Unable to refresh · '+last
+ if(db.feed&&Date.now()/1000-db.feed.updated>1800)return 'Delayed edition · '+last
+ return last
 }
 const published=x=>new Date(x.time*1000)
 function age(x){
@@ -312,11 +314,17 @@ async function refreshNews(){
  busy=true;lastCheck=Date.now()
  if($('feedStatus'))$('feedStatus').textContent=newsStatus()
  try{
-  const res=await fetch('./briefing',{headers:{'X-LifeOS':'briefing'},signal:AbortSignal.timeout(20000)})
+  const request={cache:'no-store',referrerPolicy:'no-referrer',credentials:'omit'}
+  if(typeof AbortSignal.timeout==='function')request.signal=AbortSignal.timeout(20000)
+  if(localFeeds)request.headers={'X-LifeOS':'briefing'}
+  const url=localFeeds?'./briefing':mobileFeed+'?edition='+Math.floor(Date.now()/300000)
+  const res=await fetch(url,request)
+  if(!res.ok)throw Error('News request failed')
   const feed=await res.json()
-  if(!feed.stories?.length)throw Error()
+  if(!feed.stories?.length||!Number.isFinite(feed.updated))throw Error()
   if(!db.online||locked)return
   feed.stories=feed.stories.filter(x=>x.url.startsWith('https://')&&Number.isFinite(x.time))
+  if(!localFeeds&&db.feed?.updated>feed.updated)throw Error('Older edition')
   checkBreaking(feed)
   db.feed=feed;db.newsError=false
  }catch{db.newsError=true}finally{busy=false}
@@ -372,9 +380,8 @@ function markets(){
  return card('Market watch','<div class="ticker" tabindex="0">'+tiles+'</div><small>Yahoo Finance · May be delayed · Change vs previous daily close · Local times</small>','<div class="stack">'+btn('prices:-1','‹','tiny')+btn('prices:1','›','tiny')+btn('topics','Edit watchlist','tiny')+'</div>')
 }
 function news(){
- if(!localFeeds)return card('World briefing','<p>Live news and market quotes require the local LifeOS server. Run Start-LifeOS.cmd on your computer and open <a href="http://localhost:8080/">localhost:8080</a>. Each site uses a separate vault.</p>')+card('Saved articles',db.marks.map(article).join('')||blank('No saved articles here.'))
  const missing=db.feed?.failed||[]
- return `<section class="card newsHero"><div class="planet" aria-hidden="true"></div><div class="tag">${db.online?'Updates enabled':'Private reader'}</div><h1>World briefing</h1><p id="feedStatus">${newsStatus()}</p><div class="stack">${btn('online',db.online?'Turn off':'Enable live news','primary')}${db.online?btn('refresh','↻ Refresh'):''}${btn('topics','Sources & topics')}${btn('breaking',db.breaking?'Breaking alerts on':'Breaking alerts off',db.breaking?'active':'')}</div><small>When enabled, LifeOS checks a fixed set of public feeds every five minutes while unlocked. Refresh uses that cache. Publishers see your IP. Filters and saved stories stay here.</small>${missing.length?'<small class="warn">Unavailable at last check · '+esc(missing.join(', '))+'</small>':''}</section>`+
+ return `<section class="card newsHero"><div class="planet" aria-hidden="true"></div><div class="tag">${db.online?'Updates enabled':'Private reader'}</div><h1>World briefing</h1><p id="feedStatus">${newsStatus()}</p><div class="stack">${btn('online',db.online?'Turn off':'Enable live news','primary')}${db.online?btn('refresh','↻ Refresh'):''}${btn('topics','Sources & topics')}${btn('breaking',db.breaking?'Breaking alerts on':'Breaking alerts off',db.breaking?'active':'')}</div><small>${localFeeds?'LifeOS checks public feeds every five minutes while unlocked. Publishers see your IP.':'LifeOS checks the public GitHub edition every five minutes while unlocked. Updates may be delayed. GitHub sees your IP.'} Filters and saved stories stay on this device.</small>${missing.length?'<small class="warn">Unavailable at last check · '+esc(missing.join(', '))+'</small>':''}</section>`+
  (db.watch.length&&db.feed?markets():'')+
  `<div class="newsGrid"><div>${card('Headlines','<div class="channels">'+tabs(['All',...db.topics,'Saved'],topic,'topic')+'</div>'+stories(limit),btn('todayOnly',onlyToday?'✓ Today only':'Today only','tiny '+(onlyToday?'active':'')))}</div><div>${digest()}${card('Reader settings','<p>Briefings group recent headlines by topic on this device. AI releases use announcement keywords from publisher feeds.</p><small>Breaking alerts flag new headlines marked breaking or urgent within the last 30 minutes. Enable notifications in Settings for generic system alerts.</small>',btn('go:Settings','Settings','tiny'))}</div></div>`
 }
@@ -667,6 +674,7 @@ function tick(){
  }
  }
  if(now-lastAge>=60000){
+  if($('feedStatus'))$('feedStatus').textContent=newsStatus()
   lastAge=now
   document.querySelectorAll('[data-pub]').forEach(el=>el.textContent=age({time:Number(el.dataset.pub)}))
  }
@@ -677,3 +685,4 @@ fetch('./holidays.json').then(r=>r.json()).then(data=>{holidays=data;if(db&&page
 gate()
 setInterval(tick,1000)
 document.addEventListener('visibilitychange',tick)
+window.addEventListener('online',()=>{if(db?.online&&!locked&&!$('unlock'))refreshNews()})
