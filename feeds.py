@@ -95,3 +95,10 @@ def briefing():
                          publishers=list(dict.fromkeys(x[1] for x in sources)))).encode()
             stamp=time.time()
         return cache
+
+if __name__ == '__main__':
+    # Public RSS and market metadata only. Never read the browser vault.
+    data = json.loads(briefing())
+    for story in data['stories']:
+        story.pop('excerpt', None)
+    print(json.dumps(data))
