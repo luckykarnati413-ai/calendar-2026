@@ -105,6 +105,8 @@ jobs:
                   with http.urlopen(req,timeout=20) as resp: return json.load(resp)
               except urllib.error.HTTPError as e:
                   print('Request failed',parse.urlsplit(url).hostname,e.code)
+                  error=json.loads(e.read()).get('error')
+                  if isinstance(error,dict): print(error.get('status'),error.get('message','')[:240])
                   raise SystemExit(1)
           audience='//iam.googleapis.com/projects/290377606712/locations/global/workloadIdentityPools/lifeos-news/providers/github'
           jwt=request(os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']+'&audience='+parse.quote(audience,safe=''),
@@ -114,6 +116,8 @@ jobs:
               'requestedTokenType':'urn:ietf:params:oauth:token-type:access_token',
               'scope':'https://www.googleapis.com/auth/cloud-platform',
               'subjectTokenType':'urn:ietf:params:oauth:token-type:jwt','subjectToken':jwt})['access_token']
+          access=request('https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/lifeos-news@lifeos-private-tmxpth6.iam.gserviceaccount.com:generateAccessToken',
+                         {'scope':['https://www.googleapis.com/auth/firebase.messaging'],'lifetime':'300s'},access)['accessToken']
           alerts=json.loads(base64.b64decode(os.environ['ALERTS'])) if os.environ['ALERTS'] else []
           validate=os.environ['GITHUB_EVENT_NAME']!='schedule'
           if validate: alerts=[dict(kind='test',stamp=str(int(time.time())),stories='[]')]
