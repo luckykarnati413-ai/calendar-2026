@@ -13,6 +13,8 @@ concurrency:
   cancel-in-progress: false
 jobs:
   collect:
+    outputs:
+      alerts: ${{ steps.publish.outputs.alerts }}
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
@@ -25,6 +27,7 @@ jobs:
       - name: Collect public headlines and quotes
         run: python3 -B feeds.py > "$RUNNER_TEMP/briefing.json"
       - name: Publish only briefing.json to public-news
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -45,6 +48,32 @@ jobs:
               if new['updated']-q['time'] < 345600:
                   by_name.setdefault(q['name'],q)
           new['quotes'] = list(by_name.values())
+          # Only public feed fields leave this job. No device identifiers or account data.
+          import os, re
+          from datetime import datetime, timezone, timedelta
+          now=int(new['updated'])
+          ist=datetime.fromtimestamp(now,timezone(timedelta(hours=5,minutes=30)))
+          old_titles={x['title'] for x in old['stories']}
+          stories=sorted(new['stories'], key=lambda x:x['time'], reverse=True)
+          urgent=re.compile(r'\b(breaking|urgent|news alert|just in|developing story|flash alert)\b',re.I)
+          alerts=[]
+          def prepare(kind, rows):
+              data={'kind':kind, 'stamp':str(now), 'stories':'[]'}
+              batch=[]
+              for x in rows:
+                  entry={k:x[k] for k in ('title','topic','source','time')}
+                  trial=json.dumps(batch+[entry],ensure_ascii=False,separators=(',',':'))
+                  if len(trial.encode())<=1500:
+                      batch.append(entry)
+                      data['stories']=trial
+              if batch: alerts.append(data)
+          prepare('breaking',(x for x in stories if x['title'] not in old_titles and
+                  -120<=now-x['time']<3600 and urgent.search(x['title'])))
+          if ist.hour in (7,18) and old['updated']<now-60*ist.minute-ist.second:
+              prepare('digest',(x for x in stories if -120<=now-x['time']<43200))
+          if alerts:
+              with open(os.environ['GITHUB_OUTPUT'],'a') as output:
+                  print('alerts='+base64.b64encode(json.dumps(alerts).encode()).decode(),file=output)
           if new['stories']==old['stories'] and new['quotes']==old['quotes'] and new['updated']-old['updated']<1800:
               sys.exit(0)
           payload = dict(branch='public-news',sha=meta['sha'],message='Refresh public briefing',
@@ -54,3 +83,44 @@ jobs:
           if [ -f "$RUNNER_TEMP/update.json" ]; then
             gh api --method PUT "$target" --input "$RUNNER_TEMP/update.json" --silent
           fi
+  notify:
+    needs: collect
+    if: github.ref == 'refs/heads/main' && (needs.collect.outputs.alerts != '' || github.event_name != 'schedule')
+    permissions:
+      id-token: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Send public alerts with short-lived Google credentials
+        env:
+          ALERTS: ${{ needs.collect.outputs.alerts }}
+        run: |
+          python3 - <<'PY'
+          import base64,json,os,time,urllib.request as http,urllib.parse as parse,urllib.error
+          def request(url,data=None,token=None):
+              headers={'Content-Type':'application/json'}
+              if token: headers['Authorization']='Bearer '+token
+              req=http.Request(url,headers=headers,data=json.dumps(data).encode() if data else None)
+              try:
+                  with http.urlopen(req,timeout=20) as resp: return json.load(resp)
+              except urllib.error.HTTPError as e:
+                  print('Request failed',parse.urlsplit(url).hostname,e.code)
+                  raise SystemExit(1)
+          audience='//iam.googleapis.com/projects/290377606712/locations/global/workloadIdentityPools/lifeos-news/providers/github'
+          jwt=request(os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']+'&audience='+parse.quote(audience,safe=''),
+                      token=os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN'])['value']
+          access=request('https://sts.googleapis.com/v1/token',{
+              'audience':audience,'grantType':'urn:ietf:params:oauth:grant-type:token-exchange',
+              'requestedTokenType':'urn:ietf:params:oauth:token-type:access_token',
+              'scope':'https://www.googleapis.com/auth/cloud-platform',
+              'subjectTokenType':'urn:ietf:params:oauth:token-type:jwt','subjectToken':jwt})['access_token']
+          alerts=json.loads(base64.b64decode(os.environ['ALERTS'])) if os.environ['ALERTS'] else []
+          validate=os.environ['GITHUB_EVENT_NAME']!='schedule'
+          if validate: alerts=[dict(kind='test',stamp=str(int(time.time())),stories='[]')]
+          for data in alerts:
+              msg={'topic':'lifeos-public-news-v1','data':data,
+                   'android':{'priority':'HIGH','ttl':'1800s','restricted_package_name':'app.lifeos.personal'}}
+              request('https://fcm.googleapis.com/v1/projects/lifeos-private-tmxpth6/messages:send',
+                      {'message':msg,'validate_only':validate},access)
+              print('Validated' if validate else 'Sent',data['kind'])
+          PY
