@@ -43,6 +43,7 @@ function save(){
  queue=queue.catch(()=>{}).then(async()=>{
  const data=await crypto.subtle.encrypt({name:'AES-GCM',iv},k,plain)
  localStorage.setItem(vault,JSON.stringify({salt:s,iv:base(iv),data:btoa(Array.from(new Uint8Array(data),b=>String.fromCharCode(b)).join(''))}))
+ scheduleCloud()
  }).catch(e=>{alert('Save failed. Check browser storage before leaving.');throw e})
  return queue
 }
@@ -51,9 +52,98 @@ function initial(){
  for(const x of JSON.parse(localStorage.calendar_tasks_v1||'[]'))items.push({...x,kind:'Task',repeat:x.daily?'Daily':'Once',reminder:!!x.time})
  return {items,logs:[],sent:{},marks:[],theme:'Dark',region:'IN',timeout:15,horizon:90,topics:topics.slice(),watch:indices.slice(),widgets:widgets.slice(),duration:25}
 }
+// Only the Firebase web client identifier is bundled. No privileged credentials.
+const firebaseWebKey='AIzaSyBJKouLqOhnA8fROlMJmE7FifVW5b5hOsY'
+let account=null
+async function authRequest(method,body){
+ const response=await fetch('https://identitytoolkit.googleapis.com/v1/accounts:'+method+'?key='+firebaseWebKey,{
+  method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',credentials:'omit',
+  redirect:'error',referrerPolicy:'no-referrer',body:JSON.stringify(body)
+ })
+ const result=await response.json()
+ if(!response.ok)throw new Error(result.error?.message||'AUTH_ERROR')
+ return result
+}
+function accountCard(){
+ const linked=db.identity
+ const status=account?'Signed in as '+esc(account.email):linked?'Linked to '+esc(linked.email)+' · Local session':'Local session'
+ const controls=account?btn('account-out','Sign out and lock'):btn('account-in','Sign in')
+ return card('Firebase account','<p>'+status+'</p><small>Sign in to connect encrypted sync. Your local vault also works offline.</small><br><div class="stack">'+controls+(!linked?btn('account-new','Create account'):'')+(account&&linked?btn('account-unlink','Unlink device'):'')+'</div>')
+}
+function accountDialog(mode,email='',message=''){
+ const signup=mode==='new',reset=mode==='reset',verify=mode==='verify'
+ const title=signup?'Create account':reset?'Reset account password':verify?'Verify email':'Sign in'
+ const password=reset?'':field('password','Firebase password','','password','required minlength="10" autocomplete="'+(signup?'new-password':'current-password')+'"')
+ dialog(title,
+  '<p>Firebase handles your account online. Use a different password from your local vault. Resetting the account password cannot recover the vault.</p>'+
+  field('email','Account email',email,'email','required autocomplete="username"')+password+
+  (signup?field('repeat','Confirm Firebase password','','password','required minlength="10" autocomplete="new-password"'):'')+
+  '<p role="status" id="authStatus">'+esc(message)+'</p><div class="stack">'+
+  (!signup?btn('account-new','Create account','tiny'):'')+((signup||reset||verify)?btn('account-in','Sign in','tiny'):'')+
+  (!reset?btn('account-reset','Forgot password?','tiny'):'')+
+  (!verify&&!reset&&!signup?btn('account-verify','Resend verification','tiny'):'')+'</div><br>',
+  async f=>{
+   const status=$('authStatus'),submit=modal.querySelector('button.primary')
+   const fail=msg=>{status.textContent=msg;submit.disabled=false}
+   if(signup&&f.password!==f.repeat)return fail('The passwords do not match.')
+   submit.disabled=true
+   status.textContent='Contacting Firebase…'
+   try{
+    if(reset){
+     await authRequest('sendOobCode',{requestType:'PASSWORD_RESET',email:f.email})
+     return fail('If this account exists, check your inbox for a reset link.')
+    }
+    if(signup&&localStorage.getItem(vault)){
+     let same=false
+     try{await decrypt(JSON.parse(localStorage.getItem(vault)),f.password);same=true}catch{}
+     if(same)return fail('Choose a separate password for Firebase.')
+    }
+    const signed=await authRequest(signup?'signUp':'signInWithPassword',{email:f.email,password:f.password,returnSecureToken:true})
+    const user=(await authRequest('lookup',{idToken:signed.idToken})).users[0]
+    if(!status.isConnected||!modal.open||locked)return
+    if(!user.emailVerified){
+     if(signup||verify)await authRequest('sendOobCode',{requestType:'VERIFY_EMAIL',idToken:signed.idToken})
+     if(status.isConnected&&modal.open)accountDialog('in',f.email,'Verify your email before signing in. Check your inbox or resend verification.')
+     return
+    }
+    if(db?.identity&&db.identity.uid!==user.localId)return fail('This device vault is linked to another account.')
+    credentials={token:signed.idToken,refresh:signed.refreshToken,expires:Date.now()+3300000}
+    account={uid:user.localId,email:user.email}
+    modal.close()
+    if(db){db.identity=account;change()}else gate()
+   }catch(e){
+    const code=e.message.split(' ')[0]
+    const errors={EMAIL_EXISTS:'Email already registered. Sign in or reset your password.',INVALID_EMAIL:'Check your email address.',TOO_MANY_ATTEMPTS_TRY_LATER:'Too many attempts. Try again later.',CONFIGURATION_NOT_FOUND:'Firebase Authentication is not initialized.',OPERATION_NOT_ALLOWED:'Email sign-in is disabled in Firebase.',WEAK_PASSWORD:'Please use a stronger password.',EMAIL_NOT_FOUND:reset?'If this account exists, check your inbox.':'Check your email and password.'}
+    fail(errors[code]||(e instanceof TypeError?'Check your internet connection and try again.':'Could not authenticate. Check your email and password.'))
+   }
+  },reset?'Send reset email':verify?'Send verification':title)
+}
+function accountGate(){
+ const form=$('unlock')
+ const block=document.createElement('div')
+ block.innerHTML=account?'<p>Signed in as '+esc(account.email)+'. Unlock your local vault separately.</p>'+btn('account-local','Sign out','tiny'):
+  '<div class="divider"></div><div class="stack">'+btn('account-in','Sign in with Firebase','tiny')+btn('account-new','Create account','tiny')+'</div><small>Optional online account · Vault unlock works offline.</small>'
+ form.append(block)
+}
+document.addEventListener('click',event=>{
+ const action=event.target.closest('[data-a]')?.dataset.a
+ if(!action?.startsWith('account-'))return
+ const mode=action.slice(8)
+ if(mode==='out')return lock()
+ if(mode==='local'){credentials=null;account=null;return gate()}
+ if(mode==='unlink'){
+  if(confirm('Remove the account link from this vault? Your Firebase account and local records will remain.')){
+   stopCloud();credentials=null;delete db.cloudBase;delete db.identity;account=null;change()
+  }
+  return
+ }
+ accountDialog(mode,modal.querySelector('input[type=email]')?.value||'')
+})
+
 function gate(){
  const fresh=!localStorage.getItem(vault)
- app.innerHTML=`<div class="gate"><section class="art">${art(true)}<div>${logo}<h1>One day<br>at a time.</h1><p>Your plans, habits and memories in one private space.</p></div></section><form id="unlock"><p class="tag">Personal workspace</p><h1>${fresh?'Create your vault':'Welcome back'}</h1><p>${fresh?'Choose a password to encrypt your calendar and personal data on this browser.':'Unlock your personal dashboard.'}</p>${fresh?field('name','First name (optional)','','text','maxlength="40"'):''}${field('pass','Vault password','','password','required minlength="10" autocomplete="'+(fresh?'new':'current')+'-password"')}${fresh?field('confirm','Confirm password','','password','required autocomplete="new-password"'):''}<small id="error" class="warn"></small><button class="primary">${fresh?'Create private vault':'Unlock LifeOS'} →</button>${fresh?'<small>Use at least 10 characters. No password recovery. Existing local calendar records will be encrypted and their unencrypted copies removed.</small>'+btn('restore','Restore encrypted backup','flat'):'<small>Local storage only · No cloud sync</small>'}</form></div>`
+ app.innerHTML=`<div class="gate"><section class="art">${art(true)}<div>${logo}<h1>One day<br>at a time.</h1><p>Your plans, habits and memories in one private space.</p></div></section><form id="unlock"><p class="tag">Personal workspace</p><h1>${fresh?'Create your vault':'Welcome back'}</h1><p>${fresh?'Choose a password to encrypt your calendar and personal data on this browser.':'Unlock your personal dashboard.'}</p>${fresh?field('name','First name (optional)','','text','maxlength="40"'):''}${field('pass','Vault password','','password','required minlength="10" autocomplete="'+(fresh?'new':'current')+'-password"')}${fresh?field('confirm','Confirm password','','password','required autocomplete="new-password"'):''}<small id="error" class="warn"></small><button class="primary">${fresh?'Create private vault':'Unlock LifeOS'} →</button>${fresh?'<small>Use at least 10 characters. No password recovery. Existing local calendar records will be encrypted and their unencrypted copies removed.</small>'+btn('restore','Restore encrypted backup','flat'):'<small>Local unlock · Optional encrypted sync in Settings</small>'}</form></div>`
+ accountGate()
  $('unlock').onsubmit=async e=>{
  e.preventDefault()
  const f=Object.fromEntries(new FormData(e.target)),submit=e.target.querySelector('button.primary')
@@ -62,15 +152,19 @@ function gate(){
  try{
  if(fresh){
  if(localStorage.getItem(vault))return location.reload()
- salt=base(random(16));key=await derive(f.pass,salt);db=initial();db.name=f.name;await save()
+ salt=base(random(16));key=await derive(f.pass,salt);db=initial();db.name=f.name;if(account)db.identity=account;await save()
  await decrypt(JSON.parse(localStorage.getItem(vault)),f.pass)
  for(const k of ['cal2026_events','calendar_tasks_v1','calendar_sent','calendar_notify'])localStorage.removeItem(k)
  }else{const obj=JSON.parse(localStorage.getItem(vault));salt=obj.salt;[key,db]=await decrypt(obj,f.pass)}
+ if(account&&db.identity&&db.identity.uid!==account.uid){
+  db=null;key=null;account=null;gate();$('error').textContent='Different account linked to this vault. Sign in with that account or unlock locally.';return
+ }
+ if(account&&!db.identity){db.identity=account;await save()}
  newsDefaults();activity=Date.now();render();if(db.online)refreshNews()
  }catch(err){db=null;key=null;submit.disabled=false;$('error').textContent=fresh?'Setup failed. Check local storage and reload.':'Check your password and try again.'}
  }
 }
-async function lock(){hideRailLabel();hidePraise();locked=true;modal.close();app.replaceChildren();$('alerts').replaceChildren();await queue;location.reload()}
+async function lock(){hideRailLabel();hidePraise();locked=true;stopCloud();credentials=null;modal.close();app.replaceChildren();$('alerts').replaceChildren();await queue;location.reload()}
 window.addEventListener('storage',e=>{if(e.key===vault&&db)location.reload()})
 for(const event of ['keydown','pointerdown','wheel','touchstart'])document.addEventListener(event,()=>{if(db&&!locked&&Date.now()-activity>db.timeout*60000)lock();else activity=Date.now()})
 
@@ -103,7 +197,7 @@ function edit(kind,id,d=day){
  f=>{
  if(!f.title.trim())return
  if(!f.time)delete f.reminder
- const item={...x,...f,id:id||uid(),reminder:!!f.reminder,done:x.done||[],checks:x.steps===f.steps?x.checks||{}:{}}
+ const item={...x,...f,id:id||uid(),reminder:kind==="Habit"&&!event?!!x.reminder:!!f.reminder,done:x.done||[],checks:x.steps===f.steps?x.checks||{}:{}}
  if(kind==='Habit')item.repeat=f.repeat
  if(id)Object.assign(x,item);else db.items.push(item)
  change()
@@ -114,7 +208,7 @@ function progress(x){return steps(x).length?pct((x.checks?.all||[]).length,steps
 function item(x,d=x.date,showDate=false){
  const can=['Task','Habit','Bucket list'].includes(x.kind)&&(x.kind!=='Habit'||occurs(x,d)),checked=done(x,d),goal=x.kind==='Goal',k=goal?'all':d
  const meta=[showDate&&fmt(d,{day:'numeric',month:'short',year:'numeric'}),x.time,x.priority,x.category,x.period,x.mood,x.repeat!=='Once'&&x.repeat,x.reminder&&'Alert',x.kind==='Task'&&d<today()&&!checked&&'Overdue'].filter(Boolean).join(' · ')
- return `<div class="item">${can?`<input type="checkbox" aria-label="Complete ${esc(x.title)}" data-a="toggle:${x.id}:${d}" ${checked?'checked':''}>`:`<b style="color:${/^#[a-f0-9]{6}$/i.test(x.color)?x.color:'var(--mint)'}">●</b>`}${btn('edit:'+x.id,`<span class="${checked?'done':''}">${esc(x.emoji||'')} ${esc(x.title)}</span><small>${esc(meta)}</small>`,'grow')}${goal?'<b>'+progress(x)+'%</b>':''}${x.kind==='Task'&&!checked?btn('focus:'+x.id,'▷','tiny'):''}</div>${goal?bar(progress(x)):''}${steps(x).map((s,i)=>`<label><input type="checkbox" data-a="step:${x.id}:${k}:${i}" ${x.checks?.[k]?.includes(i)?'checked':''}> ${esc(s)}</label>`).join('')}`
+ return `<div class="item">${can?`<input type="checkbox" aria-label="Complete ${esc(x.title)}" data-a="toggle:${x.id}:${d}" ${checked?'checked':''}>`:`<b style="color:${/^#[a-f0-9]{6}$/i.test(x.color)?x.color:'var(--mint)'}">●</b>`}${btn('edit:'+x.id,`<span class="${checked?'done':''}">${esc(x.emoji||'')} ${esc(x.title)}</span><small>${esc(meta)}</small>`,'grow')}${x.kind==='Habit'&&page==='Habits'?btn('edit:'+x.id,'Edit','tiny'):''}${goal?'<b>'+progress(x)+'%</b>':''}${x.kind==='Task'&&!checked?btn('focus:'+x.id,'▷','tiny'):''}</div>${goal?bar(progress(x)):''}${steps(x).map((s,i)=>`<label><input type="checkbox" data-a="step:${x.id}:${k}:${i}" ${x.checks?.[k]?.includes(i)?'checked':''}> ${esc(s)}</label>`).join('')}`
 }
 function holiday(d){
  if(db.region==='Off')return ''
@@ -190,7 +284,11 @@ function habits(){
  for(const d of [...x.done].sort()){streak=x.done.includes(shift(d,-interval))?streak+1:1;best=Math.max(streak,best)}
  if(!history(interval+1).some(d=>done(x,d)))streak=0
  const days=history(84)
- return item(x,today())+(!occurs(x,today())?'<small>Check in on '+fmt(x.date,{weekday:'long'})+'s from '+x.date+'</small>':'')+`<small>${streak} ${interval===7?'week':'day'} streak · Best ${best} · ${pct(days.slice(-30).filter(d=>occurs(x,d)&&done(x,d)).length,days.slice(-30).filter(d=>occurs(x,d)).length)}% over the last 30 days</small><div class="heat">${days.map(d=>`<i title="${d}" class="${done(x,d)?'on':''}"></i>`).join('')}</div>`
+ return item(x,today())+(!occurs(x,today())?'<small>Check in on '+fmt(x.date,{weekday:'long'})+'s from '+x.date+'</small>':'')+`<small>${streak} ${interval===7?'week':'day'} streak · Best ${best} · ${pct(days.slice(-30).filter(d=>occurs(x,d)&&done(x,d)).length,days.slice(-30).filter(d=>occurs(x,d)).length)}% over the last 30 days</small><div class="habit-history"><small>${fmt(days[0])} – Today · Tap a square to check or undo</small><div class="heat">${days.map(d=>{
+  const checked=done(x,d),off=x.repeat==='Weekly'&&diff(d,x.date)%7!==0&&!checked
+  const label=fmt(d,{weekday:'short',day:'numeric',month:'short',year:'numeric'})+(off?' · Not scheduled':checked?' · Undo check-in':d<x.date?' · Before start date':' · Check in')
+  return `<input type="checkbox" data-a="history:${esc(x.id)}:${d}" aria-label="${esc(x.title)} · ${label}" title="${label}" ${checked?'checked':''} ${off?'disabled':''} class="${d<x.date?'early':''}">`
+ }).join('')}</div></div>`
  }).join('')||blank('Start a habit to track streaks and see your last 12 weeks.'),add('Habit',today()))
 }
 function goals(){return card('Goals',list('Goal').map(x=>item(x,x.date,true)).join('')||blank('Set a target date and break a goal into milestones.'),add('Goal',today()))}
@@ -389,7 +487,7 @@ function options(groups){
  dialog('Customize',groups.map(([k,label,choices])=>'<h3>'+label+'</h3>'+choices.map(x=>check(x,x,db[k].includes(x))).join('')).join(''),f=>{for(const [k,l,choices] of groups)db[k]=choices.filter(x=>f[x]);topic='All';change()})
 }
 function settings(){
- return `<div class="two"><div>${card('Personal workspace',`<form id="prefs">${field('name','Display name',db.name,'text','maxlength="40"')}${select('theme','Theme',['Dark','Light','Automatic'],db.theme)}<small>Theme changes save immediately. Automatic uses light from 07:00 to 19:00 local time.</small>${select('region','Indian holidays · IN or state code',['Off',...Object.keys(holidays)],db.region)}<small>Regional holidays from python-holidays through 2035. Outside 2026–35 only selected fixed dates are shown. Festival dates may change.</small>${field('timeout','Lock after idle minutes',db.timeout,'number','min="1" max="120" required')}<button class="primary">Save settings</button></form>`)}${card('Dashboard',btn('widgets','Choose widgets'))}</div><div>${card('Private vault','<p>Encrypted on this browser. Clearing site data deletes your vault. Back up regularly and keep your password safe.</p><div class="stack">'+btn('backup','Export encrypted backup')+btn('restore','Restore backup')+btn('lock','Lock now')+'</div>')}${card('Reminders','<p>In-app alerts run while unlocked. Unanswered task alerts repeat once after ten minutes. Browser notifications use generic text. Locked or sleeping browsers can delay alerts. Export a saved timed item to your calendar for independent alarms. Calendar exports contain readable event details.</p>'+btn('notify',db.notify?'Disable notifications':'Enable notifications'))}${card('Privacy','<p>No account or cloud sync. Live feeds are '+(db.online?'on':'off')+'. Voice input requires on-device recognition. Use your own browser profile, a locked computer and a strong password.</p>'+btn('go:News','Manage news'))}</div></div>`
+ return `<div class="two"><div>${card('Personal workspace',`<form id="prefs">${field('name','Display name',db.name,'text','maxlength="40"')}${select('theme','Theme',['Dark','Light','Automatic'],db.theme)}<small>Theme changes save immediately. Automatic uses light from 07:00 to 19:00 local time.</small>${select('region','Indian holidays · IN or state code',['Off',...Object.keys(holidays)],db.region)}<small>Regional holidays from python-holidays through 2035. Outside 2026–35 only selected fixed dates are shown. Festival dates may change.</small>${field('timeout','Lock after idle minutes',db.timeout,'number','min="1" max="120" required')}<button class="primary">Save settings</button></form>`)}${card('Dashboard',btn('widgets','Choose widgets'))}</div><div>${accountCard()}${cloudCard()}${card('Private vault','<p>Encrypted on this browser. Clearing site data deletes your vault. Back up regularly and keep your password safe.</p><div class="stack">'+btn('backup','Export encrypted backup')+btn('restore','Restore backup')+btn('lock','Lock now')+'</div>')}${card('Reminders','<p>In-app alerts run while unlocked. Unanswered task alerts repeat once after ten minutes. Browser notifications use generic text. Locked or sleeping browsers can delay alerts. Export a saved timed item to your calendar for independent alarms. Calendar exports contain readable event details.</p>'+btn('notify',db.notify?'Disable notifications':'Enable notifications'))}${card('Privacy','<p>Firebase sign-in is optional. Encrypted sync is optional. Live feeds are '+(db.online?'on':'off')+'. Voice input requires on-device recognition. Use your own browser profile, a locked computer and a strong password.</p>'+btn('go:News','Manage news'))}</div></div>`
 }
 function applyTheme(){
  const hour=new Date().getHours()
@@ -420,7 +518,7 @@ function showRailLabel(button){
 function sidebar(current){
  const lockIcon='<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg>'
  const control=(name,action,svg,active=false)=>`<button type="button" class="rail-button ${active?'active':''}" aria-label="${name}" ${active?'aria-current="page"':''} data-a="${action}">${svg}<span>${name}</span></button>`
- return `<aside>${logo}<nav aria-label="LifeOS">${screens.map((name,j)=>control(name,'go:'+name,icon(j),j===current)).join('')}</nav><div class="divider"></div><small>Private · Local only</small>${control('Lock vault','lock',lockIcon)}</aside>`
+ return `<aside>${logo}<nav aria-label="LifeOS">${screens.map((name,j)=>control(name,'go:'+name,icon(j),j===current)).join('')}</nav><div class="divider"></div><small>Private · Encrypted</small>${control('Lock vault','lock',lockIcon)}</aside>`
 }
 function bindRail(){
  const rail=app.querySelector('aside')
@@ -564,6 +662,14 @@ document.addEventListener('click',async e=>{
  case 'add':return edit(b,null,c||today())
  case 'edit':return edit(x.kind,b)
  case 'delete':if(confirm('Delete this record and its history?')){db.items=db.items.filter(x=>x.id!==b);change()}return
+ case 'history':
+  if(!done(x,c)&&c<x.date){
+   if(!confirm('Move the start date of '+x.title+' to '+fmt(c,{day:'numeric',month:'long',year:'numeric'})+' and check in? This changes the completion percentage.')){
+    e.preventDefault();return
+   }
+   x.date=c
+  }
+  // History and today's checkbox share the same completion dates.
  case 'toggle':
   x.done??=[]
   x.done=done(x,c)?x.done.filter(d=>d!==c):[...x.done,c]
@@ -682,6 +788,148 @@ function tick(){
 }
 if('serviceWorker'in navigator)navigator.serviceWorker.register('./sw.js').then(r=>r.update()).catch(()=>{})
 fetch('./holidays.json').then(r=>r.json()).then(data=>{holidays=data;if(db&&page==='Calendar')render()}).catch(()=>{})
+// The Firebase session and the derived cloud key exist only while unlocked.
+let credentials=null, cloud=null, cloudTimer, cloudMessage=''
+const cloudFields=['items','logs','marks','name','birth','horizon','theme','region','widgets','duration','breakMinutes','topics','publishers','watch']
+function snapshot(source=db){
+ return JSON.stringify(Object.fromEntries(cloudFields.filter(k=>Object.hasOwn(source,k)).map(k=>[k,source[k]])))
+}
+const pack=data=>btoa(Array.from(new Uint8Array(data),b=>String.fromCharCode(b)).join(''))
+const unpack=s=>Uint8Array.from(atob(s),x=>x.charCodeAt(0))
+const fingerprint=async plain=>pack(await crypto.subtle.digest('SHA-256',enc.encode(plain)))
+function cloudCard(){
+ const status=cloudMessage||(account?'Ready to connect':'Sign in with your verified account to sync')
+ return card('Encrypted cloud sync','<small>Cloud Firestore · Mumbai, India</small><p id="cloudStatus" role="status">'+esc(status)+'</p>'+
+  '<div class="stack">'+(cloud?btn('sync-now','Sync now','primary')+btn('sync-stop','Pause sync'):account?btn('sync-start','Connect sync','primary'):btn('account-in','Sign in to sync'))+'</div>'+
+  '<p>Sync tasks, calendar, journals, habits, goals, focus history, saved stories and preferences. News cache, alerts and device permissions stay local.</p><small>Checks every minute while connected and unlocked. Locking pauses sync. Keep a separate backup.</small>')
+}
+function cloudStatus(text){
+ cloudMessage=text
+ if($('cloudStatus'))$('cloudStatus').textContent=text
+}
+function stopCloud(){
+ clearTimeout(cloudTimer)
+ cloud?.controller.abort()
+ cloud=null
+ cloudMessage=''
+}
+function scheduleCloud(){
+ if(!cloud||locked||cloud.last===snapshot())return
+ clearTimeout(cloudTimer)
+ cloudTimer=setTimeout(()=>syncCloud(),1500)
+}
+async function cloudRequest(c,query='',sealed){
+ if(cloud!==c||locked)throw Error()
+ const auth=credentials
+ const common={cache:'no-store',redirect:'error',credentials:'omit',referrerPolicy:'no-referrer',signal:c.controller.signal}
+ if(Date.now()>auth.expires){
+  const result=await fetch('https://securetoken.googleapis.com/v1/token?key='+firebaseWebKey,{
+   ...common,method:'POST',body:new URLSearchParams({grant_type:'refresh_token',refresh_token:auth.refresh})
+  })
+  if(!result.ok)throw Error('session')
+  const fresh=await result.json()
+  if(fresh.user_id!==account?.uid)throw Error('session')
+  Object.assign(auth,{token:fresh.id_token,refresh:fresh.refresh_token,expires:Date.now()+3300000})
+ }
+ const url='https://firestore.googleapis.com/v1/projects/lifeos-private-tmxpth6/databases/(default)/documents/vaults/'+encodeURIComponent(account.uid)
+ const response=await fetch(url+query,{...common,method:sealed?'PATCH':'GET',
+  headers:{Authorization:'Bearer '+auth.token,...(sealed?{'Content-Type':'application/json'}:{})},
+  body:sealed?JSON.stringify({fields:{sealed:{stringValue:sealed}}}):undefined})
+ if(!sealed&&response.status===404)return null
+ if([401,403].includes(response.status))throw Error('session')
+ if(!response.ok)throw Error('retry')
+ return response.json()
+}
+async function syncCloud(pass){
+ const c=cloud
+ if(!c||c.busy||locked||!account||!credentials)return
+ c.busy=true
+ cloudStatus('Checking for changes…')
+ try{
+  await queue
+  const doc=await cloudRequest(c)
+  if(cloud!==c)return
+  const revision=doc?.updateTime
+  const envelope=doc?JSON.parse(doc.fields.sealed.stringValue):null
+  if(!c.key){
+   c.salt=envelope?.salt||pack(random(16))
+   c.key=await derive(pass,unpack(c.salt))
+  }
+  const algorithm={name:'AES-GCM',additionalData:enc.encode('LifeOS/v1/'+account.uid)}
+  let incoming
+  if(doc){
+   try{
+    if(envelope.salt!==c.salt)throw Error()
+    const plain=await crypto.subtle.decrypt({...algorithm,iv:unpack(envelope.iv)},c.key,unpack(envelope.data))
+    incoming=JSON.parse(new TextDecoder().decode(plain))
+    if(!['items','logs','marks'].every(k=>Array.isArray(incoming[k])))throw Error()
+   }catch{throw Error('passphrase')}
+  }
+  if(cloud!==c||locked)return
+  const local=snapshot(),remote=doc?snapshot(incoming):null
+  const hash=await fingerprint(local), previous=db.cloudBase
+  if(cloud!==c||locked||local!==snapshot())return
+  let pull=false
+  if(doc&&remote!==local&&previous?.revision!==revision){
+   if(modal.open||document.activeElement?.matches('input,textarea,select')){
+    cloudStatus('Finish editing before syncing.');return
+   }
+   if(previous?.hash===hash)pull=true
+   else{
+    const choice=prompt('Versions differ. This device has '+db.items.length+' records. Mumbai has '+incoming.items.length+' records from '+new Date(revision).toLocaleString()+'. Type CLOUD to replace local synced records or DEVICE to replace cloud records. Cancel to pause and export a backup first.')
+    if(!['CLOUD','DEVICE'].includes(choice)){stopCloud();cloudStatus('Paused. Both versions kept.');render();return}
+    pull=choice==='CLOUD'
+   }
+  }
+  let next=revision, finalHash=hash
+  if(pull){
+   finalHash=await fingerprint(remote)
+   if(cloud!==c||locked||local!==snapshot()||modal.open)return
+   for(const k of cloudFields)delete db[k]
+   Object.assign(db,JSON.parse(remote))
+   newsDefaults()
+  }else if(local!==remote){
+   const iv=random(12)
+   const data=await crypto.subtle.encrypt({...algorithm,iv},c.key,enc.encode(local))
+   const sealed=JSON.stringify({salt:c.salt,iv:pack(iv),data:pack(data)})
+   if(sealed.length>950000)throw Error('size')
+   if(local!==snapshot())return
+   const condition=doc?'?currentDocument.updateTime='+encodeURIComponent(revision):'?currentDocument.exists=false'
+   next=(await cloudRequest(c,condition,sealed)).updateTime
+  }
+  if(cloud!==c||locked)return
+  c.last=pull?remote:local
+  if(previous?.revision!==next||previous?.hash!==finalHash||pull){
+   db.cloudBase={revision:next,hash:finalHash}
+   await save()
+   if(pull)render()
+  }
+  if(cloud===c)cloudStatus('Synced · '+new Date().toLocaleTimeString())
+ }catch(error){
+  if(cloud!==c)return
+  const reason={session:'Sign in again with the verified owner account.',passphrase:'Unable to decrypt. Check your sync passphrase.',size:'Vault exceeds the sync limit. Export a backup.'}[error.message]
+  if(reason||!c.key){
+   stopCloud();cloudStatus(reason||'Could not connect. Check your network and reconnect.');render()
+  }else cloudStatus('Sync pending. Retrying in one minute.')
+ }finally{c.busy=false}
+}
+document.addEventListener('click',event=>{
+ const action=event.target.closest('[data-a]')?.dataset.a
+ if(!action?.startsWith('sync-')||!db||!account||locked)return
+ if(action==='sync-now')return syncCloud()
+ if(action==='sync-stop'){stopCloud();cloudStatus('Paused. Your encrypted cloud copy remains in Mumbai.');render();return}
+ dialog('Connect encrypted sync','<p>Use the same separate passphrase on each device. LifeOS cannot recover it. Connecting uploads your encrypted records if no cloud copy exists.</p>'+
+  field('phrase','Sync passphrase','','password','required minlength="14" autocomplete="off"')+
+  field('confirm','Repeat sync passphrase','','password','required autocomplete="off"')+'<small id="syncError" class="warn"></small>',f=>{
+   if(f.phrase!==f.confirm){$('syncError').textContent='Passphrases do not match.';return}
+   modal.close();modal.replaceChildren()
+   cloud={controller:new AbortController()}
+   render();syncCloud(f.phrase)
+  },'Connect and sync')
+})
+setInterval(()=>{if(!document.hidden)syncCloud()},60000)
+window.addEventListener('online',()=>syncCloud())
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)syncCloud()})
 gate()
 setInterval(tick,1000)
 document.addEventListener('visibilitychange',tick)
